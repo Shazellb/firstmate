@@ -57,6 +57,10 @@ fi
   exit 255
 }
 [ "${FM_REMOTE_REPLY_FAIL_READ:-}" != 1 ] || exit 255
+if [ -n "${FM_FAKE_SSH_HANG:-}" ]; then
+  /bin/sleep "$FM_FAKE_SSH_HANG"
+  exit 255
+fi
 host=$1
 entry=$2
 shift 2
@@ -298,6 +302,21 @@ set -e
 [ "$ssh_255_rc" -ne 0 ] || fail "ssh exit 255 returned success"
 [ ! -s "$TMP_ROOT/ssh-255.result" ] || fail "ssh exit 255 emitted a result"
 pass "transport failures and non-schema diagnostics stay out of captured results"
+
+# A connected ssh that never returns must not occupy the reply source for the
+# whole hang. The probe timeout is slack on top of the wait window; both are 1s
+# here so the bound is 2s against a 30s hang.
+hang_began=$(date +%s)
+set +e
+FM_FAKE_SSH_HANG=30 FM_REMOTE_REPLY_WAIT_SECONDS=1 FM_SECONDMATE_REMOTE_PROBE_TIMEOUT=1 \
+  remote_env "$ADAPTER" source ios > "$TMP_ROOT/hang-source.result" 2> "$TMP_ROOT/hang-source.err"
+hang_rc=$?
+set -e
+hang_elapsed=$(( $(date +%s) - hang_began ))
+[ "$hang_rc" -eq 255 ] || fail "a hung remote-reply source returned $hang_rc instead of unavailable transport"
+[ ! -s "$TMP_ROOT/hang-source.result" ] || fail "a hung remote-reply source emitted a result"
+[ "$hang_elapsed" -le 10 ] || fail "a hung remote-reply source blocked for ${hang_elapsed}s instead of the 2s bound"
+pass "a hung remote-reply source times out as unavailable transport and cannot stall the beat"
 
 remote_env "$ROOT/bin/fm-procevent.sh" start "$SID" > "$TMP_ROOT/start-one.out" 2>&1 &
 wait_for "$CLAIMS/$SID.claim" || fail "process-event runner never claimed the remote reply source"
@@ -809,8 +828,8 @@ pass "a failed mirror write never drops status content or advances the cursor"
 # source, so the recapture is bounded by RECAPTURE_WAIT_ATTEMPTS of them.
 RECAPTURE_WAIT_ATTEMPTS=3
 await_recapture_result() { # <result-path>
-  local attempt
-  for attempt in $(seq 1 "$RECAPTURE_WAIT_ATTEMPTS"); do
+  local _attempt
+  for _attempt in $(seq 1 "$RECAPTURE_WAIT_ATTEMPTS"); do
     await_reply_result "$1" && return 0
   done
   return 1

@@ -17,7 +17,8 @@
 #   ambiguous   - backend inventory could not prove either way
 #   unreadable  - backend state exists but could not be parsed
 #   unverified  - the endpoint is recorded under a session this home does not
-#                 own, so probing is not authorized
+#                 own, so probing is not authorized; a remote poll that hits
+#                 FM_SECONDMATE_REMOTE_PROBE_TIMEOUT is also unverified
 #
 # Only `dead` and `missing` authorize recovery. The probe and recovery functions
 # below own whether that means resuming the endpoint or proving its close before
@@ -26,6 +27,12 @@
 # relaunching on inconclusive evidence could create a second endpoint beside a
 # live one - and an unreachable remote host is never evidence of death, so a
 # remote route is never replaced by a local endpoint.
+# A remote state or route probe is wrapped in fm_run_timed with
+# FM_SECONDMATE_REMOTE_PROBE_TIMEOUT (default 20; zero or invalid uses 20) so a
+# connected ssh that never returns cannot stall the watcher beat; the timeout
+# is unverified and the tick continues. Watcher-side callers that share this
+# bound (pending-reply observe, remote-reply fetch, and remote-reply source
+# slack on top of FM_REMOTE_REPLY_WAIT_SECONDS) read the same variable.
 #
 # Replacement relaunch goes through `bin/fm-spawn.sh <id> --secondmate` with
 # FM_SPAWN_NO_GUARD=1, the same guarded path every recovery uses. A local mate
@@ -40,9 +47,9 @@
 #          sequence before probing, and an alive remote route is revalidated
 #          (route readable, backend matches the recorded one) so the sweep
 #          reports drift.
-#   poll - watcher tick: remote routes take one read-only state probe per
-#          check; repair still happens, but inside fm-spawn's launch gate only
-#          when a relaunch is actually authorized.
+#   poll - watcher tick: remote routes take one hard-bounded read-only state
+#          probe per check; repair still happens, but inside fm-spawn's launch
+#          gate only when a relaunch is actually authorized.
 #
 # Concurrency: fm_secondmate_liveness_lock serializes probe+kill+relaunch per
 # task across the bootstrap sweep and the watcher tick, so a concurrent
@@ -89,6 +96,28 @@ fm_secondmate_liveness_unlock() {  # <id>
 
 fm_sm_live_first_line() {
   printf '%s\n' "$1" | sed -n '1s/[[:space:]]\{1,\}/ /g;1p'
+}
+
+# Seconds one remote state/route probe may block. Watcher-side polls that share
+# this bound read the same variable; this function is the default owner.
+fm_secondmate_remote_probe_timeout() {
+  local t=${FM_SECONDMATE_REMOTE_PROBE_TIMEOUT:-20}
+  case "$t" in ''|*[!0-9]*|0) t=20 ;; esac
+  printf '%s\n' "$t"
+}
+
+# Run one fm-on.sh remote poll under FM_SECONDMATE_REMOTE_PROBE_TIMEOUT.
+# Sets FM_SM_LIVE_REMOTE_OUT and FM_SM_LIVE_REMOTE_RC. A bound hit is 124/137
+# as fm_timed_out reports it; callers map that to unverified and continue.
+fm_sm_live_remote_on() {
+  local timeout rc=0
+  timeout=$(fm_secondmate_remote_probe_timeout)
+  FM_SM_LIVE_REMOTE_OUT=
+  if FM_SM_LIVE_REMOTE_OUT=$(fm_run_timed "$timeout" "$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$@" < /dev/null 2>/dev/null); then
+    FM_SM_LIVE_REMOTE_RC=0
+  else
+    FM_SM_LIVE_REMOTE_RC=$?
+  fi
 }
 
 # One line per relaunch attempt and one per outcome, keyed by epoch, plus a
@@ -169,10 +198,13 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
         return 0
       fi
     fi
-    if out=$("$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh state "$id" < /dev/null 2>/dev/null); then
-      remote_rc=0
-    else
-      remote_rc=$?
+    fm_sm_live_remote_on "$id" fm-remote-secondmate-control.sh state "$id"
+    out=$FM_SM_LIVE_REMOTE_OUT
+    remote_rc=$FM_SM_LIVE_REMOTE_RC
+    if fm_timed_out "$remote_rc"; then
+      FM_SM_LIVE_STATE=unverified
+      FM_SM_LIVE_REASON="remote endpoint probe timed out on $remote_host"
+      return 0
     fi
     if [ "$remote_rc" -eq 255 ]; then
       FM_SM_LIVE_REASON="remote host unavailable or endpoint state unknown; route preserved on $remote_host"
@@ -187,10 +219,13 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
     case "$agent_state" in
       alive)
         if [ "$mode" = full ]; then
-          if route_out=$("$FM_SM_LIVE_LIB_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh route "$id" < /dev/null 2>/dev/null); then
-            remote_rc=0
-          else
-            remote_rc=$?
+          fm_sm_live_remote_on "$id" fm-remote-secondmate-control.sh route "$id"
+          route_out=$FM_SM_LIVE_REMOTE_OUT
+          remote_rc=$FM_SM_LIVE_REMOTE_RC
+          if fm_timed_out "$remote_rc"; then
+            FM_SM_LIVE_STATE=unverified
+            FM_SM_LIVE_REASON="remote endpoint probe timed out on $remote_host"
+            return 0
           fi
           if [ "$remote_rc" -eq 255 ]; then
             FM_SM_LIVE_REASON="remote host unavailable or endpoint route unknown; route preserved on $remote_host"

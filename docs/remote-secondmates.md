@@ -49,6 +49,8 @@ Provisioning checks any available supported backend; launch checks the selected 
 - It arms bounded SSH dead-peer detection, so a vanished host (a reboot, a dropped link) fails within a bounded window instead of hanging indefinitely.
 
 Its [script header](../bin/fm-on.sh) owns the keepalive defaults and environment overrides.
+Watcher-side remote polls add a separate hard bound so a connected ssh whose remote job never returns cannot stall the local beat.
+[`bin/fm-secondmate-liveness-lib.sh`](../bin/fm-secondmate-liveness-lib.sh) owns that bound.
 
 ### Remote clone and entrypoint
 

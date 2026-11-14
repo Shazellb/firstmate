@@ -762,10 +762,11 @@ test_sweep_noop_with_no_secondmate_meta() {
 # --- library level: the watcher's poll-mode remote probe ---------------------
 # bin/fm-secondmate-liveness-lib.sh's `poll` mode is the read-only probe the
 # watcher tick runs per cadence: exactly one remote `state` call, `dead` and
-# `missing` alone authorize relaunch, and transport failure (ssh exit 255) is
-# never evidence of death. Full-mode remote readiness repair and route
-# revalidation remain the startup sweep's own behavior, covered by the sweep
-# tests above and tests/fm-remote-secondmate-lifecycle-e2e.test.sh.
+# `missing` alone authorize relaunch, transport failure (ssh exit 255) is
+# never evidence of death, and a poll that hits FM_SECONDMATE_REMOTE_PROBE_TIMEOUT
+# is unverified so a hung ssh cannot stall the beat. Full-mode remote readiness
+# repair and route revalidation remain the startup sweep's own behavior,
+# covered by the sweep tests above and tests/fm-remote-secondmate-lifecycle-e2e.test.sh.
 
 # make_remote_probe_world <name>: a parent home carrying one remote-route
 # secondmate meta plus a fake ssh that logs every call and answers with
@@ -791,6 +792,10 @@ EOF
   cat > "$fakebin/ssh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FM_FAKE_SSH_LOG:?}"
+if [ -n "${FM_FAKE_SSH_HANG:-}" ]; then
+  /bin/sleep "$FM_FAKE_SSH_HANG"
+  exit 255
+fi
 [ -z "${FM_FAKE_REMOTE_REPLY:-}" ] || printf '%s\n' "$FM_FAKE_REMOTE_REPLY"
 exit "${FM_FAKE_REMOTE_RC:-0}"
 SH
@@ -857,6 +862,26 @@ test_remote_poll_probe_unreachable_preserves_route() {
   [ "$out" = 'skipped|unknown|0|||remote endpoint probe unreadable on lab-host' ] \
     || fail "a non-transport remote probe failure must stay inconclusive, got: $out"
   pass "poll probe: unreachable or inconclusive remote reads preserve the route"
+}
+
+test_remote_poll_probe_timeout_is_unverified() {
+  local w out began elapsed
+  w=$(make_remote_probe_world probe-timeout)
+
+  began=$(date +%s)
+  out=$(probe_remote "$w" poll FM_FAKE_SSH_HANG=30 FM_SECONDMATE_REMOTE_PROBE_TIMEOUT=1)
+  elapsed=$(( $(date +%s) - began ))
+  [ "$out" = 'skipped|unverified|0|||remote endpoint probe timed out on lab-host' ] \
+    || fail "a hung remote poll must be unverified and must not relaunch, got: $out"
+  [ "$elapsed" -le 10 ] \
+    || fail "a hung remote poll blocked the probe for ${elapsed}s instead of the 1s bound"
+  [ -s "$w/ssh.log" ] || fail "the bounded poll never reached ssh"
+
+  : > "$w/ssh.log"
+  out=$(probe_remote "$w" poll FM_FAKE_REMOTE_REPLY=alive FM_SECONDMATE_REMOTE_PROBE_TIMEOUT=1)
+  [ "$out" = 'alive|alive|0|||' ] \
+    || fail "a fast remote poll under the same bound must stay alive, got: $out"
+  pass "poll probe: a hung ssh times out as unverified and cannot stall the beat"
 }
 
 # make_remote_probe_world_rex <name>: the same remote probe world on a rex
@@ -1014,6 +1039,7 @@ test_relaunch_waits_for_other_mates_relaunch_lock
 test_sweep_refuses_relaunch_on_ledger_errors
 test_remote_poll_probe_maps_states
 test_remote_poll_probe_unreachable_preserves_route
+test_remote_poll_probe_timeout_is_unverified
 test_remote_full_probe_rex_route
 test_remote_full_probe_rex_backend_drift
 test_remote_full_probe_rex_readiness_verdicts

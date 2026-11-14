@@ -86,6 +86,11 @@ MAX_DOC_BYTES=${FM_REMOTE_REPLY_MAX_DOC_BYTES:-262144}
 # vocabulary - a report the mate has not finished writing refuses exactly like a
 # path that will never exist - so a refusal fails open rather than being read as
 # final (see cmd_ingest).
+# Every watcher-side fm-on.sh poll is hard-bounded: a fetch uses
+# FM_SECONDMATE_REMOTE_PROBE_TIMEOUT, and a source poll adds that slack on top
+# of WAIT_SECONDS, so a connected ssh that never returns cannot occupy this
+# runner indefinitely. A bound hit is reported as SSH_UNAVAILABLE.
+# bin/fm-secondmate-liveness-lib.sh owns the probe-timeout default.
 SSH_UNAVAILABLE=255
 DOCUMENT_LOCAL_FAILURE=2
 
@@ -95,10 +100,22 @@ DOCUMENT_LOCAL_FAILURE=2
 . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
 # shellcheck source=bin/fm-pending-reply-lib.sh
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 usage() { sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
+# Seconds of transport slack on top of a source wait, and the whole bound for a
+# short fetch. Same variable as bin/fm-secondmate-liveness-lib.sh.
+remote_probe_timeout() {
+  local t=${FM_SECONDMATE_REMOTE_PROBE_TIMEOUT:-20}
+  case "$t" in ''|*[!0-9]*|0) t=20 ;; esac
+  printf '%s\n' "$t"
+}
+
+# Run fm-on.sh with <extra> seconds plus the probe timeout. A bound hit is
+# SSH_UNAVAILABLE so the runner treats unknown completion like a lost transport.
 # Lifecycle-lock EXIT traps must compose temporary-path cleanup with lock
 # release; installing only one would silently drop the other obligation.
 # Track ingest/fetch paths outside function locals so cleanup survives unwinding.
@@ -108,8 +125,29 @@ INGEST_TMP=''
 FETCH_ERR=''
 FETCH_TMP=''
 SOURCE_OUT=''
+TIMED_TMP=''
 cleanup_temp_paths() {
-  rm -rf -- ${INGEST_TMP:+"$INGEST_TMP"} ${FETCH_ERR:+"$FETCH_ERR"} ${FETCH_TMP:+"$FETCH_TMP"} ${SOURCE_OUT:+"$SOURCE_OUT"}
+  rm -rf -- ${INGEST_TMP:+"$INGEST_TMP"} ${FETCH_ERR:+"$FETCH_ERR"} ${FETCH_TMP:+"$FETCH_TMP"} ${SOURCE_OUT:+"$SOURCE_OUT"} ${TIMED_TMP:+"$TIMED_TMP"}
+}
+
+remote_on_timed() {  # <extra-seconds> <fm-on args...>
+  local extra=$1 rc=0 bound slack timed_tmp
+  shift
+  case "$extra" in ''|*[!0-9]*) extra=0 ;; esac
+  slack=$(remote_probe_timeout)
+  bound=$((extra + slack))
+  # Confine fm_run_timed's status files so a TERM during the poll cannot leave
+  # them in the caller's TMPDIR; EXIT cleanup removes this directory too.
+  timed_tmp=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/fm-remote-on-timed.XXXXXX") \
+    || return "$SSH_UNAVAILABLE"
+  TIMED_TMP=$timed_tmp
+  TMPDIR="$timed_tmp" fm_run_timed "$bound" "$SCRIPT_DIR/fm-on.sh" "$@" || rc=$?
+  rm -rf -- "$timed_tmp"
+  TIMED_TMP=''
+  if fm_timed_out "$rc"; then
+    return "$SSH_UNAVAILABLE"
+  fi
+  return "$rc"
 }
 trap cleanup_temp_paths EXIT
 
@@ -322,7 +360,7 @@ cmd_source() {
   output=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-remote-reply-source.XXXXXX") \
     || die "cannot stage remote reply source output"
   SOURCE_OUT=$output
-  "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-delta-read.sh \
+  remote_on_timed "$WAIT_SECONDS" "$id" fm-remote-delta-read.sh \
     "$REMOTE_LOG" "$CURSOR_OFFSET" "$CURSOR_HASH" "$WAIT_SECONDS" \
     < /dev/null > "$output" || rc=$?
   if [ "$rc" -eq "$WINDOW_CLOSED_EMPTY" ]; then
@@ -469,7 +507,7 @@ fetch_document() { # <id> <remote-relative> <result-var>
   FETCH_ERR=$err
   tmp=$(umask 077; mktemp "$parent/.remote-doc.XXXXXX") || { rm -f -- "$err"; FETCH_ERR=''; return "$DOCUMENT_LOCAL_FAILURE"; }
   FETCH_TMP=$tmp
-  "$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-file.sh get "$rel" "$MAX_DOC_BYTES" < /dev/null > "$tmp" 2> "$err" || rc=$?
+  remote_on_timed 0 "$id" fm-remote-file.sh get "$rel" "$MAX_DOC_BYTES" < /dev/null > "$tmp" 2> "$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     FETCH_DOC_REASON=$(summarize_fetch_reason "$err" "$rel")
     rm -f -- "$tmp" "$err"
