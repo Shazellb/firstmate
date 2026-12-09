@@ -343,6 +343,7 @@ projection_cleanup() {
   printf 'release\n' >&8 2>/dev/null || true
   local pid
   for pid in "${PROJECTION_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+  [ -z "${PROJECTION_SHELL_PID:-}" ] || kill "$PROJECTION_SHELL_PID" 2>/dev/null || true
   fm_test_cleanup
 }
 
@@ -355,6 +356,11 @@ make_projection_pair() {
   mkfifo "$D/events" "$D/release-$1-a" "$D/release-$1-b"
   exec 9<>"$D/events" 8<>"$D/release-$1-a" 7<>"$D/release-$1-b"
   PROJECTION_PIDS=()
+  # An unregistered husk reads as agent-free only when its pane shell is a live
+  # process the real process table can see, so the fake herdr names this one.
+  sleep 3600 >/dev/null 2>&1 &
+  PROJECTION_SHELL_PID=$!
+  printf '%s' "$PROJECTION_SHELL_PID" > "$D/shell-pid"
   trap projection_cleanup EXIT
   : > "$A/home/config/herdr-presentation-spaces"
   : > "$B/home/config/herdr-presentation-spaces"

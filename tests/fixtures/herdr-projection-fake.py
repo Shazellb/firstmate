@@ -114,6 +114,19 @@ with (root / "model.lock").open("w") as lock:
             result = {"agent": {"agent_status": "idle"}}
         else:
             error = {"code": "agent_not_found"}
+    elif command == ("pane", "process-info"):
+        # An unregistered pane reads as an agent-free husk only with a proven
+        # shell process view, so answer like a real pane: a shell until the
+        # launch lands, then the agent.
+        pane_id = option("--pane")
+        # The shell pid must be a live process in the real process table for
+        # the proof; the test names a stand-in in shell-pid.
+        shell_pid = int((root / "shell-pid").read_text())
+        running = {"pid": shell_pid + 1, "name": "claude", "argv": ["claude"], "cmdline": "claude"}
+        shell = {"pid": shell_pid, "name": "zsh", "argv0": "zsh", "argv": ["-zsh"], "cmdline": "-zsh"}
+        result = {"type": "pane_process_info", "process_info": {
+            "pane_id": pane_id, "shell_pid": shell_pid,
+            "foreground_processes": [running if pane_id in state["agents"] else shell]}}
     elif command in (("pane", "run"), ("pane", "send-text")):
         payload = args[3]
         if payload.startswith(". '"):

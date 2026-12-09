@@ -7,6 +7,8 @@
 # refreshed: 2026-12-03
 # fm-mail-check carries its measured sample plus the budget timeouts its
 # new .env budget cases wait out, pending a refresh from green CI.
+# fm-kimi-brief-delivery-live-e2e carries a provisional 60 ms capability-skip
+# measured on a Linux host, pending a refresh from green CI.
 path	duration_ms
 tests/fm-afk-contract.test.sh	11737
 tests/fm-afk-inject-e2e.test.sh	41251
@@ -159,6 +161,7 @@ tests/fm-inactive-reconcile.test.sh	68602
 tests/fm-inbox.test.sh	6059
 tests/fm-install-herdr.test.sh	205
 tests/fm-jev-mem-guard.test.sh	238
+tests/fm-kimi-brief-delivery-live-e2e.test.sh	60
 tests/fm-kimi-harness.test.sh	78016
 tests/fm-kimi-trust-prompt-live-e2e.test.sh	100
 tests/fm-kiro-harness.test.sh	31301
