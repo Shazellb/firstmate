@@ -3638,6 +3638,77 @@ EOF
   pass "Pi watch extension: a nested load keeps the live session's watch marker"
 }
 
+# Another extension can load this file a second time in the same process (a
+# fresh resource loader re-runs the cached factory). That instance never
+# receives session_start, so it must not take liveness or the load marker from
+# the session's own generation, before or after that session starts.
+test_pi_second_factory_load_cannot_steal_the_live_generation() {
+  local repo home plugin log stop out status
+  repo="$TMP_ROOT/pi-second-load-root"
+  home="$TMP_ROOT/pi-second-load-home"
+  log="$TMP_ROOT/pi-second-load.log"
+  stop="$TMP_ROOT/pi-second-load.stop"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'arm\n' >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+trap 'exit 0' TERM INT
+while [ ! -e "$FM_STOP_FILE" ] && [ -e "$0" ]; do sleep 0.02; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" FM_STOP_FILE="$stop" node --input-type=module 2>&1 <<'EOF'
+import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const marker = `${process.env.FM_HOME}/state/.pi-watch-extension-loaded`;
+function makePi() {
+  const handlers = new Map();
+  const session = { handlers, tool: null };
+  session.pi = {
+    on(event, handler) {
+      handlers.set(event, handler);
+    },
+    registerCommand() {},
+    registerTool(candidate) {
+      if (candidate.name === "fm_watch_arm_pi") session.tool = candidate;
+    },
+    sendUserMessage: async () => {},
+  };
+  return session;
+}
+
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+const live = makePi();
+mod.default(live.pi);
+const loaded = readFileSync(marker, "utf8");
+const early = makePi();
+mod.default(early.pi);
+if (readFileSync(marker, "utf8") !== loaded) throw new Error("second load before session_start replaced the marker");
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+await live.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+const started = readFileSync(marker, "utf8");
+const late = makePi();
+mod.default(late.pi);
+if (readFileSync(marker, "utf8") !== started) throw new Error("second load replaced the live generation's marker");
+
+const result = await live.tool.execute("tool-call", {}, undefined, undefined, {});
+if (!result.details?.ok || !result.details.message.includes("already owns an arm child")) {
+  throw new Error(`live session lost its generation: ${JSON.stringify(result.details)}`);
+}
+await live.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+writeFileSync(process.env.FM_STOP_FILE, "stop\n");
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi second factory load must leave the live session able to arm"
+  [ -z "$out" ] || fail "Pi second-load test printed output: $out"
+  pass "Pi watch extension: a second factory load cannot take the live generation"
+}
+
 test_pi_session_transition_generation_owner() {
   local repo home plugin child_pid_file child_marker_file marker_root arm_log fail_once out status
   repo="$TMP_ROOT/pi-session-transition-root"
@@ -6595,6 +6666,7 @@ test_pi_actionable_close_rechecks_session_lock
 test_pi_arm_distinguishes_session_lock_ownership
 test_pi_arm_reads_a_windows_tagged_session_lock
 test_pi_extension_keeps_marker_of_live_ancestor_session
+test_pi_second_factory_load_cannot_steal_the_live_generation
 test_pi_session_transition_generation_owner
 test_pi_session_replacement_carries_inflight_actionable_close
 test_pi_streaming_followup_is_replayed_after_replacement

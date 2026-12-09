@@ -645,6 +645,10 @@ Plain Pi and pi-signed share the same tracked `.pi/extensions/fm-primary-pi-watc
 
 On 2026-09-22 the deterministic transition suite additionally proved that replacement shutdown leaves the established predecessor running under a `handoff` generation marker until a distinct `active` successor generation commits, an actionable reason observed before process close cannot reuse its predecessor as the successor, and a handoff marker from an absent replacement extension cannot suppress session-start or turn-end outage diagnostics.
 
+On 2026-12-09, Pi 1.5.2 was observed to re-run the cached extension factory when a second `DefaultResourceLoader` called `reload()` in the same process.
+The second instance received no `session_start`, and the first instance's `fm_watch_arm_pi` and load marker stayed on its own generation.
+`tests/fm-pi-watch-extension.test.sh` holds the regression with a public lifecycle fixture.
+
 On 2026-09-02 the same suite, the strict typecheck, and the credential-free real-SDK guard were rerun against `@earendil-works/pi-coding-agent` 0.84.4 after the extension stopped waiting for `before_agent_start` before settling a main delivery; [`runtime-backends.md`](runtime-backends.md#2026-09-02-streaming-time-watcher-delivery) owns the exact commands and output.
 Observed guarantee: a wake delivered while main was streaming was followed by a verified successor and by delivery of the next actionable close, a replacement replayed only the follow-up Pi had not consumed, an exhausted restoration delivered its typed failure without launching an arm past the retry bound, and a verified successor that failed while a branch settlement still held its wake took the ordinary bounded retry once that delivery settled.
 

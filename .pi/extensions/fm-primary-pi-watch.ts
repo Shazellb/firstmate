@@ -5,13 +5,19 @@
 // /fork, reload) as well as terminal quit. This extension binds one generation per
 // session activation. Only the active live generation may start, stop, rearm, or
 // clear the arm child. Replacement shutdown publishes a generation-bound handoff
-// phase but retains its established child until the next owning session_start (or
-// fresh factory bind) publishes a distinct active generation and commits the
-// tracked replacement arm without a model turn. A replacement handoff carries
+// phase but retains its established child until the next owning session_start
+// publishes a distinct active generation and commits the tracked replacement
+// arm without a model turn. A replacement handoff carries
 // actionable closes that were still pending delivery; its durable state lives at
 // state/extensions/pi-primary-watch/session-replacement-actionable.json.
 // Terminal quit leaves the final generation stopped so late callbacks cannot rearm.
 // Stale callbacks from a prior generation are no-ops against the active replacement.
+// Running the factory activates nothing: another extension may load this file a
+// second time in the same process (a fresh resource loader re-runs every cached
+// factory), and that instance never receives session_start. A generation becomes
+// active at its own session_start, or from its own tool or command when no live
+// generation exists. A factory run publishes the load marker only while the
+// marker does not already name this process.
 //
 // Delivery versus consumption (stated once here):
 // Each actionable close restores continuity in one generation-owned pump,
@@ -311,13 +317,16 @@ function lockOwnership(): LockOwnership {
 // marker must keep naming the live session above it (#5202). Pid equality with
 // the lock is not required because a wrapper such as pi-signed may hold the lock
 // while the extension host runs as its child.
-function markerNamesLiveAncestor(): boolean {
-  let markerPid = "";
+function markerOwnerPid(): string {
   try {
-    markerPid = readFileSync(marker, "utf8").split(/\r?\n/)[1] ?? "";
+    return readFileSync(marker, "utf8").split(/\r?\n/)[1] ?? "";
   } catch {
-    return false;
+    return "";
   }
+}
+
+function markerNamesLiveAncestor(): boolean {
+  const markerPid = markerOwnerPid();
   if (!/^[0-9]+$/.test(markerPid) || markerPid === String(process.pid) || !pidAlive(markerPid)) {
     return false;
   }
@@ -675,7 +684,6 @@ process.once("exit", cleanupOnProcessExit);
 export default function (pi: ExtensionAPI) {
   if (process.env.FM_TASK_ID) return;
   let generation = createGeneration();
-  activateGeneration(generation);
 
   let calmPresentation: CalmPresentationState = {
     active: false,
@@ -1328,6 +1336,13 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  // The tool and command belong to this instance's session, so they may claim a
+  // vacant slot, but never displace a live generation or revive a stopped one.
+  function armFromSession(): ArmResult {
+    if (!generation.stopping && (!activeGeneration || activeGeneration.stopping)) activateGeneration(generation);
+    return activateOwnedWatch(generation);
+  }
+
   function activateOwnedWatch(owner: SessionGeneration): ArmResult {
     if (!generationIsLive(owner)) return { ok: false, message: shuttingDownMessage };
     if (lockOwnership() !== "owned") return startArm(owner);
@@ -1371,6 +1386,7 @@ export default function (pi: ExtensionAPI) {
   pi.on?.("session_start", async () => {
     if (generation.stopping) generation = createGeneration();
     activateGeneration(generation);
+    publishGenerationOwner(generation, "active");
     if (lockOwnership() !== "owned") return;
     activateOwnedWatch(generation);
   });
@@ -1383,7 +1399,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand?.("fm-watch-arm-pi", {
     description: "Arm firstmate watcher supervision through the Pi extension instead of foreground bash.",
     handler: async (_args, ctx) => {
-      const result = activateOwnedWatch(generation);
+      const result = armFromSession();
       ctx.ui.notify(result.message, result.ok ? "info" : "warning");
     },
   });
@@ -1424,7 +1440,7 @@ export default function (pi: ExtensionAPI) {
       return new Container();
     },
     execute: async () => {
-      const result = activateOwnedWatch(generation);
+      const result = armFromSession();
       return {
         content: [{ type: "text", text: result.message }],
         details: result,
@@ -1435,6 +1451,7 @@ export default function (pi: ExtensionAPI) {
   // Pi loads project extensions before the first model turn can run the locked
   // session-start command. Publish this generation while the lock is absent so
   // that command can distinguish a loaded extension from a missing one; a
-  // foreign live lock still suppresses publication.
-  publishGenerationOwner(generation, "active");
+  // foreign live lock still suppresses publication. A marker already naming this
+  // process stays, so a second load cannot overwrite the live generation's.
+  if (markerOwnerPid() !== String(process.pid)) publishGenerationOwner(generation, "active");
 }
