@@ -66,9 +66,10 @@
 #            registered until its owner concludes it with `handled`.
 # reconcile  Idempotent liveness entry the watcher calls on its ordinary cycle:
 #            republish every durably captured result with no handled
-#            acknowledgement yet, skipping an announcement that is still queued
-#            unacknowledged, and start a runner for any registered source that
-#            has no live owner and
+#            acknowledgement yet - regardless of any earlier publication, or,
+#            with config/procevent-publish-once, unless its identical wake is
+#            still queued - and
+#            start a runner for any registered source that has no live owner and
 #            no open task-owned round. This is liveness repair only - it never
 #            discovers results by
 #            polling the source, because the child blocks on the source itself.
@@ -103,10 +104,12 @@
 #            "already-handled: id seq" on every repeat call, atomically
 #            deduplicated so a paired external effect is never authorized
 #            twice. Until this is called, the result stays eligible for
-#            bounded re-announcement after each consumption. Marking a result
-#            handled does not retire its source registration or claim, with one
-#            exception: acknowledging the terminal round of a task-owned source
-#            is that board's conclude step, so it also drops the registration
+#            bounded re-announcement on every reconcile (with
+#            config/procevent-publish-once, whenever its wake is no longer
+#            queued). Marking a result handled does not retire its
+#            source registration or claim, with one exception: acknowledging
+#            the terminal round of a task-owned source is that board's
+#            conclude step, so it also drops the registration
 #            that kept the board with its owner, and reports `retired:` too.
 # retire     Drop a registration, stop a runner this home owns, release the claim.
 #            Idempotent, and still the supported explicit path after a source has
@@ -178,8 +181,8 @@
 # announcement and a byte-identical replay produces none at all. Every other
 # adapter keeps the strict publish-before-apply order, because without a
 # declared downstream channel an applied-and-acknowledged result would otherwise
-# go silent. An unhandled result stays eligible for bounded re-announcement after
-# each consumption in both modes, exactly as before.
+# go silent. An unhandled result stays eligible for bounded re-announcement on
+# every reconcile in both modes, exactly as before.
 #
 # Polling again is adapter-owned through the same kind of seam. An adapter that
 # answers exit 0 to `bin/fm-procevent-<adapter>.sh relisten` keeps this runner
@@ -245,7 +248,7 @@
 # about the source side of the handoff.
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
@@ -807,14 +810,13 @@ cmd_register_extension() {
 
 # Publish every durably captured result with no handled acknowledgement yet.
 # Capture already happened, so this only turns durable state into durable
-# events. While an identical unacknowledged row is still queued, this call
-# appends nothing; once that row is consumed and the result is still unhandled,
-# the next call re-announces it, so a result stays eligible for re-announcement
-# across restarts and drains until `fm_procevent_mark_handled` records it.
-# Returns 0 when a row was appended, 3 when an identical one was already queued
-# (published, nothing appended), and 1 otherwise.
+# events. By default it republishes on every call regardless of any earlier
+# publication, so a result stays eligible for re-announcement across restarts
+# and drains until `fm_procevent_mark_handled` records it. With
+# config/procevent-publish-once, an identical queued wake makes publication a
+# no-op, while an absent row stays eligible for retry.
 publish_result() {  # <result-file>
-  local result=$1 id seq adapter line status=1 owner_task='' message='' record=''
+  local result=$1 id seq adapter line status=1 owner_task='' message='' record='' key payload
   local ring_backend ring_target ring_meta inbox_dir handled_dir pre_existing existing new_record
   id=$(fm_procevent_result_source_id "$result")
   seq=$(fm_procevent_result_sequence "$result")
@@ -896,27 +898,30 @@ EOF
       esac
     fi
     unset FM_PROCEVENT_CAPTURE_SOURCE_LOCK_HELD
-    # Re-announce only once the previous announcement has been consumed. A
-    # duplicate row appended while the first is still queued is not new work,
-    # yet every durable append reopens the recovery episode, so a handling
-    # successor would close with an empty rearm-resurface wake on each poll
-    # for as long as the handling turn runs.
-    # A guard rejection (3) means the announcement is already durably queued:
-    # nothing was appended, but it is not a failed publication either.
-    fm_wake_append_guarded procevent_announcement_not_queued \
-      check "procevent:$id:$seq" "check: $line" "procevent:$id:$seq" "check: $line"
-    case "$?" in
-      0) status=0 ;;
-      3) status=3 ;;
-    esac
+    key="procevent:$id:$seq"
+    payload="check: $line"
+    if [ ! -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/procevent-publish-once" ]; then
+      # Default: republish on every call, exactly as before the opt-in.
+      if fm_wake_append check "$key" "$payload"; then
+        status=0
+      fi
+    # Opt-in (config/procevent-publish-once, docs/configuration.md): a queued
+    # copy already owns delivery for this result. Check and append under the
+    # queue lock so publishers and drain acknowledgements cannot race, and a
+    # duplicate never reopens the recovery episode.
+    elif fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"; then
+      if awk -F '\t' -v key="$key" -v payload="$payload" '
+        $3 == "check" && $4 == key && $5 == payload { found=1 }
+        END { exit !found }
+      ' "$FM_WAKE_QUEUE" 2>/dev/null \
+        || fm_wake_append_locked check "$key" "$payload"; then
+        status=0
+      fi
+      fm_lock_release "$FM_WAKE_QUEUE_LOCK"
+    fi
   fi
   fm_procevent_source_lock_release "$id"
   return "$status"
-}
-
-# Guard for fm_wake_append_guarded, evaluated under the queue lock.
-procevent_announcement_not_queued() {  # <key> <payload>
-  ! fm_wake_queued_carries_locked check "$1" "$2"
 }
 
 publish_pending() {  # [result-file-to-skip]
@@ -961,6 +966,32 @@ isolate_process() {  # <wait|detach> <command> [argv...]
   perl -e "$program" "$mode" "$@" >/dev/null 2>&1 &
 }
 
+# Git for Windows, MSYS2 and Cygwin share a ps that rejects -o and prints a fixed
+# "PID PPID PGID ..." table instead.
+fm_procevent_ps_is_cygwin_family() {
+  case "$_FM_UNAME" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+  esac
+  return 1
+}
+
+# Print <pid>'s process group id. On the Cygwin-family table a row may open
+# with a one-letter status, such as S for a stopped process, that shifts every
+# column, so the PID column is located before PGID is read.
+# A failed ps or a missing row prints nothing, which callers refuse.
+fm_procevent_process_group() {  # <pid>
+  local table
+  if ! fm_procevent_ps_is_cygwin_family; then
+    ps -o pgid= -p "$1" 2>/dev/null | tr -d '[:space:]'
+    return
+  fi
+  table=$(ps -p "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$table" | awk -v pid="$1" '
+    NR == 1 { next }
+    { first = ($1 ~ /^[0-9]+$/) ? 1 : 2 }
+    $first == pid { print $(first + 2); exit }'
+}
+
 isolate_runner() {  # <wait|detach> <source-id>
   isolate_process "$1" "$SCRIPT_DIR/fm-procevent.sh" _start "$2"
 }
@@ -969,7 +1000,7 @@ require_isolated_group() {  # <role>
   local role=$1 pgid
   [ "${FM_PROCEVENT_RUNNER_GROUP:-}" = "$$" ] \
     || die "$role process group was not isolated"
-  pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d '[:space:]') \
+  pgid=$(fm_procevent_process_group "$$") \
     || die "cannot inspect $role process group"
   [ -n "$pgid" ] || die "cannot inspect $role process group"
   [ "$pgid" = "$$" ] || die "$role does not lead its process group"
@@ -1409,15 +1440,11 @@ EOF
   if [ "$extension_owner" -eq 0 ] && adapter_self_announcing "$adapter"; then
     self_announcing=1
   else
-    publish_result "$durable"
-    case "$?" in
-      0|3) published_capture=1 ;;
-      *)
-        if fm_procevent_is_handled "$STATE" "$id" "$(fm_procevent_result_sequence "$durable")"; then
-          handled_capture=1
-        fi
-        ;;
-    esac
+    if publish_result "$durable"; then
+      published_capture=1
+    elif fm_procevent_is_handled "$STATE" "$id" "$(fm_procevent_result_sequence "$durable")"; then
+      handled_capture=1
+    fi
     publish_pending "$durable" >/dev/null
   fi
   [ "$extension_owner" -eq 1 ] || rm -f -- "$runner"
@@ -2081,7 +2108,7 @@ runner_group_signal() {  # <signal> <pid> <identity> [proved]
       1) fm_procevent_group_alive "$pid" && return 2; return 1 ;;
       *) return 2 ;;
     esac
-    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 2
+    pgid=$(fm_procevent_process_group "$pid") || return 2
     [ "$pgid" = "$pid" ] || return 2
   fi
   # KNOWN LIMIT: portable shell cannot make this verification and signal atomic,
