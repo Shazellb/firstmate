@@ -175,15 +175,18 @@
 # folders. Import-consent flags are never written on a channel entry.
 #
 # The extra-dir scope test is structural, not a path prefix. Each argument
-# must be an absolute, existing directory that is one of the four shapes a
+# must be an absolute, existing directory that is one of the five shapes a
 # Claude spawn grants, and never /, HOME, or the Claude config directory:
 #   <home>/state/operational-inbox
 #   <home>/state/<id>.inbox
+#   <home>/state/parent-route/<id>.inbox
 #   <home>/data/<id>
 #   <code-root>/.agents/skills
 # <home> is an operational firstmate home (sibling directories state, data,
 # and config). <code-root> is a firstmate instance (AGENTS.md and bin/). A
-# secondmate launch grants only the parent home's state/<id>.inbox. A relative
+# secondmate launch grants only the parent home's state/<id>.inbox, or, when a
+# remote secondmate's host-local control plane launches it, the
+# state/parent-route/<id>.inbox inside its own home. A relative
 # --add-dir is refused rather than resolved against this process's cwd, the
 # same reason a relative CLAUDE_CONFIG_DIR is refused. A too-wide path such as
 # state/ or data/ itself is not a channel shape and is refused.
@@ -463,6 +466,13 @@ accept_channel_dir() {
   case "$base" in
     *.inbox)
       if [ "$base" != .inbox ] && [ "$parent_base" = state ] && is_operational_home "$home"; then
+        CHANNEL_DIR_REAL=$real
+        return 0
+      fi
+      # A remote secondmate's host-local control plane keeps its state under
+      # <home>/state/parent-route, so its inbox sits one level deeper.
+      if [ "$base" != .inbox ] && [ "$parent_base" = parent-route ] && [ "$(basename -- "$home")" = state ] \
+        && is_operational_home "$(dirname -- "$home")"; then
         CHANNEL_DIR_REAL=$real
         return 0
       fi

@@ -933,6 +933,53 @@ test_secondmate_channel_inbox_is_trusted() {
   pass "fm-claude-trust.sh: a secondmate parent inbox is trusted"
 }
 
+# A remote secondmate's host-local control plane spawns with its state under
+# <home>/state/parent-route, so the inbox that launch grants sits there. This
+# drives the real spawn with that control plane's state and data overrides.
+test_remote_secondmate_spawn_trusts_the_parent_route_inbox() {
+  local case_dir home out inbox
+  case_dir="$TMP_ROOT/sm-parent-route-spawn"
+  home="$case_dir/remote-mate"
+  seed_secondmate_home "$home" remote-n1 clone
+  mkdir -p "$home/state/parent-route" "$home/data/.parent-route"
+  out=$(FM_SKIP_SECONDMATE_INHERIT=1 FM_SKIP_SECONDMATE_SYNC=1 \
+    FM_TEST_STATE_OVERRIDE="$home/state/parent-route" \
+    FM_TEST_DATA_OVERRIDE="$home/data/.parent-route" \
+    spawn_secondmate_claude "$case_dir" "$home" remote-n1)
+  expect_code 0 $? "a remote secondmate's host-local claude spawn must succeed: $out"
+  inbox="$(cd "$home/state/parent-route/remote-n1.inbox" && pwd -P)"
+  assert_trusted "$case_dir/claude-config/.claude.json" "$home" \
+    "the remote secondmate home was not recorded as trusted"
+  assert_trusted "$case_dir/claude-config/.claude.json" "$inbox" \
+    "the parent-route inbox was not recorded as trusted"
+  assert_trust_only_no_import_consent "$case_dir/claude-config/.claude.json" "$inbox" \
+    "the parent-route inbox gained unearned import consent"
+  assert_present "$case_dir/launch.log" "the remote secondmate spawn sent no launch command"
+  pass "fm-spawn.sh: a remote secondmate spawn pre-trusts its parent-route inbox"
+}
+
+test_parent_route_channel_dir_refusals() {
+  local rec out home dir
+  rec=$(make_case parent-route-refusals)
+  read_case "$rec"
+  home="$CASE_DIR/fm-home"
+  make_channel_home "$home" task1
+  mkdir -p "$home/state/parent-route/task1.inbox" "$home/state/parent-route/.inbox" \
+    "$home/state/parent-route/operational-inbox" "$home/state/other/task1.inbox" \
+    "$home/parent-route/task1.inbox" "$CASE_DIR/decoy/state/parent-route/task1.inbox" \
+    "$CASE_DIR/decoy/data"
+  for dir in "$home/state/parent-route" "$home/state/parent-route/.inbox" \
+    "$home/state/parent-route/operational-inbox" "$home/state/other/task1.inbox" \
+    "$home/parent-route/task1.inbox" "$CASE_DIR/decoy/state/parent-route/task1.inbox"; do
+    out=$(run_trust_extra "$CONFIG" "$WT" "$PROJ" "$CONFIG" --add-dir "$dir")
+    expect_code 1 $? "$dir must be refused as a channel: $out"
+    assert_contains "$out" "not a Firstmate task-channel directory" \
+      "the refusal did not reject $dir"
+  done
+  [ ! -e "$CONFIG/.claude.json" ] || fail "a refused parent-route registration wrote a store"
+  pass "fm-claude-trust.sh: only a homed parent-route inbox is accepted"
+}
+
 test_channel_dir_refusals() {
   local rec out home op store before
   rec=$(make_case channel-refusals)
@@ -1046,5 +1093,7 @@ test_secondmate_spawn_fails_closed_when_home_trust_cannot_be_recorded
 test_channel_dirs_are_trusted_with_the_worktree
 test_channel_dir_repeat_is_idempotent
 test_secondmate_channel_inbox_is_trusted
+test_remote_secondmate_spawn_trusts_the_parent_route_inbox
+test_parent_route_channel_dir_refusals
 test_channel_dir_refusals
 test_lab_home_rejects_add_dir
